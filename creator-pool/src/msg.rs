@@ -24,7 +24,26 @@ use {
     pool_factory_interfaces::{AllPoolsResponse, PoolStateResponseForFactory},
 };
 
+// Unknown fields are REJECTED on every variant. `cw_serde` on its own
+// ignores them, so a misspelt optional field — `transaction_deadline`,
+// `max_spread`, `to`, `recipient` — would be dropped without an error and
+// the caller would get no protection and no warning. With
+// `deny_unknown_fields` such a message fails to parse and the transaction
+// reverts before any funds move.
+//
+// Every sender in this workspace emits only the fields declared here: the
+// factory's admin forwards (`PoolAdminMsg`, `UpdateConfigFromFactory`) and
+// the router's `PoolSwapExecuteMsg::SimpleSwap`. Their exact wire shapes are
+// pinned in `testing::msg_wire_tests`, so a new field on a variant has to be
+// added here before any caller can send it.
+//
+// Deliberately NOT applied to the other message enums:
+// - `MigrateMsg`: a migrate that fails reverts the factory's whole upgrade
+//   batch, so nothing that can fail on parsing is added to that path.
+// - `QueryMsg` / `PoolInstantiateMsg`: read-only, or sent only by the
+//   factory with a fixed shape; neither carries a caller safety field.
 #[cw_serde]
+#[serde(deny_unknown_fields)]
 pub enum ExecuteMsg {
     // The creator token is a native TokenFactory denom, so selling it is a
     // normal `SimpleSwap` with the creator denom attached as funds.

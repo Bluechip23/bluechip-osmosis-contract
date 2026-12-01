@@ -248,6 +248,12 @@ The **Subscribe** button lets your fans commit OSMO to your creator pool. This i
 > `belief_price = offer / expected_out`. Pre-threshold commits don't swap,
 > so they leave it `null`.
 
+> **Send only the fields shown.** The pool rejects any execute message that
+> carries a field it does not define, with an `unknown field` error naming
+> it. A misspelt `transaction_deadline` or `max_spread` therefore fails the
+> transaction instead of being ignored. Optional fields can be `null` or
+> left out.
+
 ```html
 <!-- ============================================================ -->
 <!--  SUBSCRIBE BUTTON                                            -->
@@ -1561,6 +1567,7 @@ Here's a complete, self-contained HTML page you can save and use. It includes wa
 | **"Insufficient commit-pool creation fee"** | The attached OSMO is below the factory's flat `pool_creation_fee`. Query `{ factory: {} }` for the live value and re-attach |
 | **"creation fee is disabled; do not attach any funds"** | The factory currently has the creation fee set to zero. Pass an empty `funds` array on these calls |
 | **"rate limited"** | Direct commits and swaps share a 13-second cooldown per wallet. Wait and try again |
+| **"unknown field ..., expected one of ..."** | The message sent to the pool carries a field the pool does not define, usually a misspelt optional field (`transaction_deadline`, `max_spread`, `belief_price`, `to`). The error lists the accepted names. Send only the fields shown in this guide |
 | **"Trading through this contract opens once the committer distribution has finished"** | The pool has crossed its threshold but is still paying out the supporter airdrop, so its native pool does not exist yet. Buy, Sell and Subscribe are refused until it opens. Poll `{ native_pool_id: {} }` and enable the buttons when `pool_id` is non-null |
 | **"Route exceeds the maximum of 3 hops"** | The router caps routes at 3 hops. Any creator-token pair needs at most 2 (token → OSMO → token) |
 | **"...not registered with the factory" (router)** | A hop's pool address is not in the factory registry. Use addresses from the factory's `pools` query |

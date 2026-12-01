@@ -599,6 +599,12 @@ enforce_liquidity_breaker(storage, querier, pool_id, bluechip_denom)?;
 - **Strict fund handling** — `must_pay` on every commit/swap rejects
   multi-denom or wrong-amount attachments, so no stray coins are ever
   absorbed.
+- **Strict messages** — a pool rejects any execute message that carries a
+  field it does not define. A misspelt `transaction_deadline`, `max_spread`
+  or `to` fails the transaction before funds move, instead of being dropped
+  and leaving the caller without the protection they asked for. Optional
+  fields may still be left out. (Pool queries, and the factory's and
+  router's own messages, still ignore unknown fields.)
 - **One-shot crossing** — four independent gates + the factory idempotency
   flag; `NotifyThresholdCrossed` is callable only by the registered pool,
   once.
@@ -978,11 +984,11 @@ pending per-pool config updates.
 
 Two layers, both runnable from this repo:
 
-**313 workspace unit/property tests** (mock chain): every fee split, gate,
+**322 workspace unit/property tests** (mock chain): every fee split, gate,
 recovery path, and the crossing-conservation property test
 (`creator-pool/src/testing/invariant_tests.rs`).
 
-**A 9-test end-to-end suite on the real chain modules**
+**An 11-test end-to-end suite on the real chain modules**
 (`integration-tests/`, osmosis-test-tube): the contracts run against an
 in-process Osmosis chain binary — real tokenfactory, gamm, poolmanager, and
 twap modules, not mocks. It covers:
@@ -1010,6 +1016,12 @@ twap modules, not mocks. It covers:
 9. **Commit withdrawal** — refused before 18 months; after a real 548-day
    time jump each committer gets their net back by bank transfer and the
    committed total drops accordingly.
+10. **Strict messages** — a commit with a misspelt field is refused by name
+    before any funds move; the same commit spelled correctly goes through,
+    with or without its optional fields.
+11. **Factory admin forwards** — pause, unpause, recovery, a per-pool config
+    update through the 48h timelock, and emergency withdraw + cancel, each
+    sent by the real factory, are accepted by the pool.
 
 ---
 
