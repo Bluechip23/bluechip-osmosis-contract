@@ -16,7 +16,7 @@ price oracle** — chain-native modules do the heavy lifting:
 | AMM venue | **GAMM** balancer pool (`gamm/pool/{id}`) |
 | Swaps | **poolmanager** `MsgSwapExactAmountIn` |
 | LP position | the pool contract holds its GAMM LP shares directly |
-| Commit threshold | **native OSMO base units** — no price feed values a commit; the only price read is the [fee-route TWAP](#the-fee-route-twap-the-only-price-read) that budgets the GAMM creation-fee swap |
+| Commit threshold | **native OSMO base units** — no price feed values a commit; the only price that values anything is the [fee-route TWAP](#the-fee-route-twap-the-only-price-that-values-anything) that budgets the GAMM creation-fee swap ([everything the pool reads from the chain](#what-the-pool-reads-from-the-chain)) |
 
 > Reviewing the code? Start with `packages/pool-core/src/osmosis_msgs.rs`
 > (every native message the system builds lives there), then
@@ -71,23 +71,28 @@ The commit *threshold* is **500,000 OSMO** at launch
 (`commit_threshold_limit_native = 500000000000`, 6-dec base units), tunable
 through the factory's 48h config flow (a retune applies to pools created
 after it). No oracle prices a commit or the threshold, so no external feed or
-thin-liquidity price can change *how much* OSMO a pool needs to cross. The
-protocol does make one on-chain price read — the pricing pool's 600s
-arithmetic TWAP in `factory/src/fee_twap.rs`, which budgets the ~20 USDC GAMM
-creation-fee swap at crossing. It runs inside every **pre-threshold** commit
-(via the factory's `CommitContext` query) and fails closed: if the TWAP query
-errors, or the price exceeds the plausibility ceiling, pre-threshold commits
-and crossings on every pool revert until the pricing pool recovers or the
-factory config is re-pointed. Post-threshold commits skip it. See
-[the fee-route TWAP](#the-fee-route-twap-the-only-price-read).
+thin-liquidity price can change *how much* OSMO a pool needs to cross.
+Exactly one thing in the protocol is valued with a price: the ~20 USDC GAMM
+creation-fee swap at crossing, budgeted from the pricing pool's 600s
+arithmetic TWAP in `factory/src/fee_twap.rs`. That read runs inside every
+**pre-threshold** commit (via the factory's `CommitContext` query) whenever
+the creation fee — the chain's live one or the one in the factory config —
+is in the quote coin rather than OSMO, and it fails closed: if the TWAP query errors, or the price exceeds the plausibility
+ceiling, pre-threshold commits and crossings on every pool revert until the
+pricing pool recovers or the factory config is re-pointed. Post-threshold
+commits skip it. See
+[the fee-route TWAP](#the-fee-route-twap-the-only-price-that-values-anything),
+and [what the pool reads from the chain](#what-the-pool-reads-from-the-chain)
+for the other, non-valuing reads a swap makes.
 
 ---
 
 ## Lifecycle
 
-A pool moves through these stages. The **only** user action available before
-the threshold is `Commit`; trading opens only after every committer has been
-paid.
+A pool moves through these stages. Before the threshold the only user action
+is `Commit` (plus `WithdrawCommit`, once a pool is 18 months old and still
+has not crossed); trading opens only after every committer's payout has been
+processed.
 
 ```
  Stage 0        Stage 1              Stage 2               Stage 3                    Stage 4
@@ -131,12 +136,36 @@ let set_metadata = SubMsg::reply_on_error(
 ```
 
 The pool contract is the denom **admin**, which is what lets it mint during
-distribution and when the pool opens. Direct instantiation is rejected — the
-caller must be the factory:
+distribution and when the pool opens. No message in this code transfers that
+admin role or burns tokens, so the supply only changes along the mint paths
+described below.
+
+A pool can only be instantiated by the address its instantiate message names
+as its factory, and that address is then the pool's factory for good (the
+only sender its admin messages accept):
 
 ```rust
 if info.sender != cfg.expected_factory_address { return Err(ContractError::Unauthorized {}); }
 ```
+
+This binds a pool to whoever created it; it does not stop someone
+instantiating their own copy of the code under their own "factory". What
+makes a pool official is that the real factory created it and lists it in
+its registry (see the note on `Everybody` instantiate permission under
+[who can do what](#who-can-do-what-and-how-fast)).
+
+These are fixed for the pool at this moment and never re-read from the
+factory's config: the threshold, the seed cap, the creator-excess lock, the
+two commit fee rates, the token split, and the **creator wallet**, which is
+the address that sent `Create`. No message changes the creator wallet later.
+
+Three per-pool settings start from defaults and can be changed afterwards
+through the factory's 48h per-pool config flow: the two minimum commits, the
+cooldown, and (only before the native pool exists) the swap fee.
+
+What the pool reads live from the factory each time it is needed: the
+protocol wallet, the creation-fee context, the registered router and the
+emergency-withdraw delay.
 
 ### Stage 1 — Pre-threshold (funding)
 
@@ -174,17 +203,29 @@ where it is only the portion that fills the threshold (see
 let (commit_fee_bluechip_amt, commit_fee_creator_amt) = calculate_commit_fees(fee_base, &fee_info)?;
 ```
 
-The net enters the pool's OSMO balance and the committer is recorded:
+The net enters the pool's OSMO balance and the committer is recorded twice:
+the **gross** amount (what counts toward the threshold and sizes the airdrop)
+and the **net** amount (what the pool actually holds for them, which is what
+[`WithdrawCommit`](#withdrawing-from-a-pool-that-never-crossed) refunds):
 
 ```rust
-super::record_committer(deps.storage, &sender, commit_value)?;   // ledger + O(1) distinct-committer count
+super::record_committer(deps.storage, &sender, commit_value)?;   // COMMIT_LEDGER (gross) + O(1) distinct-committer count
+COMMIT_NET_LEDGER.update(deps.storage, &sender, ..)?;            // the same committer's NET contribution
 GROSS_NATIVE_COMMITTED.save(deps.storage, &new_total)?;          // GROSS OSMO toward the threshold
 NATIVE_RAISED_FROM_COMMIT.update(..)?;                           // NET OSMO held toward the seed
 ```
 
+Each of the two fees is rounded **down** to the base unit, so the net is
+never less than 94% of the commit.
+
 Commits are floored (min **115 OSMO** pre / **25 OSMO** post, admin-tunable
-per pool up to 25,000 OSMO). Direct calls are spaced by a **13s per-wallet
-cooldown** — a spam throttle, not a trading control (see
+per pool up to 25,000 OSMO). The floor applies to the OSMO **attached**, so
+when the remaining gap is smaller than the floor the crossing commit must
+still attach at least the floor; the part that is not needed is refunded
+(see [overshoot](#threshold-overshoot-the-crossing-commit-is-capped)). The
+attached amount must equal the amount named in the message exactly, in OSMO
+only. Direct calls are spaced by a **13s per-wallet cooldown** (admin-tunable
+per pool, 0–24h) — a spam throttle, not a trading control (see
 [Sandwich / MEV protection](#sandwich--mev-protection)).
 Pre-threshold, `SimpleSwap`, `ContinueDistribution` and every claim path
 reject — only `Commit` works. A commit cannot be cancelled; the one exit is
@@ -232,6 +273,12 @@ the creator's time-locked excess (see
 It's dispatched `reply_on_error` so a factory hiccup can't revert the
 crossing; a permissionless `RetryFactoryNotify` re-sends it.
 
+The same transaction also pays the crossing commit's own 1% + 5% fees,
+refunds the part of that commit the threshold did not need, and sends the
+protocol wallet whatever part of the creation-fee reserve is no longer
+needed. If any step fails, the whole commit reverts and the pool is still
+pre-threshold.
+
 ### Stage 3 — Distribution, then the pool opens
 
 `ContinueDistribution` (permissionless; the keeper calls it) mints each
@@ -269,7 +316,8 @@ charges less than was secured at crossing, the unneeded part is sent to the
 protocol wallet in the same transaction.
 
 Until that call succeeds, `SimpleSwap` and post-threshold `Commit` revert
-with `DistributionInProgress`, and `{ "native_pool_id": {} }` returns `null`.
+with `DistributionInProgress`, and `{ "native_pool_id": {} }` returns
+`pool_id: null`.
 
 ### Stage 4 — Active trading
 
@@ -287,9 +335,22 @@ let swap_submsg = SubMsg::reply_on_success(swap_msg, REPLY_ID_SWAP_FORWARD)
     .with_payload(to_json_binary(&payload)?);
 ```
 
+The two entry points differ in cost and effect:
+
+- `SimpleSwap` works in both directions and the contract takes **no fee** on
+  it. The trader pays only what Osmosis charges inside the swap: this pool's
+  swap fee (0.3% by default) and any chain-level taker fee.
+- A post-threshold `Commit` is buy-only and still pays the 6% commit fees
+  first, so it is the "support the creator" way to buy. It records no ledger
+  entry and earns no airdrop; the tokens bought go to the sender. It needs
+  the factory to answer the `CommitContext` query (for the live protocol
+  wallet), so it fails while the factory is unreachable; `SimpleSwap` with a
+  `belief_price` makes no factory call.
+
 Third parties can also trade the pool **directly on Osmosis** — it's a normal
 native GAMM pool. The contract's `SimpleSwap` is just one convenience venue on
-top of it.
+top of it, and none of this contract's guards (pause, cooldown, breaker,
+slippage floors) apply to a trade made on the pool directly.
 
 ---
 
@@ -324,6 +385,11 @@ paths can move it:
 See [who can do what, and how fast](#who-can-do-what-and-how-fast) for the
 exact authorities and delays.
 
+Anyone else can add or remove **their own** liquidity on the same pool
+directly on Osmosis (`MsgJoinPool` / `MsgExitPool`). That liquidity is theirs
+and never passes through this contract; `{ "native_pool_id": {} }` returns
+the pool id and the LP-share denom to use.
+
 ---
 
 ## How the liquidity pool is paid for
@@ -352,11 +418,18 @@ let bluechip_fee_to_wallet = if threshold_already_hit {
 };
 ```
 
+The target the reserve fills toward is live, not fixed. When the chain
+charges the fee in OSMO, the target is the fee itself. When the fee is in the
+quote coin (USDC), it is the factory's TWAP valuation of that fee plus the
+same 20% margin the swap is allowed, plus one base unit. The reserve only
+grows, and only before the threshold; once it reaches the target the whole 1%
+goes to the protocol wallet again.
+
 At crossing the contract resolves the fee **coin** from the **live chain
 param** (not a stale config guess), so ordinary drift in the fee amount or
 a mis-set config amount does not break the crossing (a fee in an
 unsupported denom still does; see
-[fee changes on the chain](#the-fee-route-twap-the-only-price-read)):
+[fee changes on the chain](#the-fee-route-twap-the-only-price-that-values-anything)):
 
 ```rust
 // creator-pool/src/commit/threshold_payout.rs — cross-denom fee resolution
@@ -375,7 +448,7 @@ definition), converting the retained OSMO reserve into *exactly* the fee
 coin, which the contract holds until the pool is created after the
 distribution; exact-out leaves zero USDC dust once the fee is charged. The
 swap's spend cap is the factory's
-[fee-route TWAP](#the-fee-route-twap-the-only-price-read) valuation plus a
+[fee-route TWAP](#the-fee-route-twap-the-only-price-that-values-anything) valuation plus a
 20% margin, **hard-clamped to the retained reserve**:
 
 ```rust
@@ -390,7 +463,11 @@ let max_in = base_in
 ```
 
 Clamped, the swap can spend at most the 1%-retention reserve — protocol fee
-revenue, never committer or seed funds. Any other fee denom fails with an
+revenue, never committer or seed funds. Because the swap is exact-out it
+normally spends less than its cap. The reserve above the cap is sent to the
+protocol wallet at crossing; the unspent part of the cap itself (normally a
+fraction of a ~$20 fee) stays in the pool contract's OSMO balance. It is
+neither seeded nor remitted. Any other fee denom fails with an
 actionable config error instead of an opaque gamm revert. Either way the
 funding source is the same: **the 1% commit-fee retention — protocol
 revenue, never the creator.**
@@ -442,6 +519,17 @@ if !excess_refund.is_zero() {
     messages.push(get_bank_transfer_to_msg(&sender, &bluechip_denom, excess_refund)?);
 }
 ```
+
+**The gap is measured when the commit executes, not when it is signed.**
+While a pool is younger than 18 months the committed total can only rise, so
+a commit that overshoots can only ever have *more* refunded than its sender
+expected. After 18 months
+[`WithdrawCommit`](#withdrawing-from-a-pool-that-never-crossed) can lower the
+total. If another committer's withdrawal lands just before your commit, the
+gap is larger than the one you saw, and more of your commit — possibly all of
+it — is counted and bears the 6% fees instead of being refunded. `Commit` has
+no field that caps the counted amount, so on a pool past its withdrawal
+unlock time attach only what you are prepared to have counted.
 
 `GROSS_NATIVE_COMMITTED` is pinned to exactly the target at crossing —
 
@@ -519,6 +607,20 @@ protective of two independent floors:
   front-run) pool, so on its own it only stops dispatching against a stale or
   zero quote.
 
+`max_spread` is the tolerance applied to both floors. It defaults to
+**0.5%** when omitted and is capped at **5%**. A `SimpleSwap` may raise the
+cap to **10%** by also sending `allow_high_max_spread: true`; commits
+cannot. A value above the cap is rejected, and so is a `belief_price` of
+zero. If both floors come out at zero — no usable estimate and no
+`belief_price` — the swap is refused rather than sent with no minimum.
+Pre-threshold commits do not swap, so `belief_price` and `max_spread` have
+no effect on them.
+
+**Deadline.** `Commit`, `SimpleSwap` and `ClaimCreatorExcessLiquidity` accept
+an optional `transaction_deadline` (a block timestamp, in nanoseconds). The
+message is rejected if it executes after that time, which bounds how long a
+signed transaction can sit unconfirmed. Leaving it out means no deadline.
+
 Because the estimate floor is not sandwich-resistant, **post-threshold
 commits require an explicit `belief_price`** (there's no end-to-end
 `minimum_receive` backstop on that path, unlike the router):
@@ -585,8 +687,9 @@ enforce_liquidity_breaker(storage, querier, pool_id, bluechip_denom)?;
 
 ## Other protections
 
-- **Fail-closed fee budgeting** — the only price read in the protocol is the
-  [fee-route TWAP](#the-fee-route-twap-the-only-price-read), and it fails
+- **Fail-closed fee budgeting** — the only price that values anything in the
+  protocol is the
+  [fee-route TWAP](#the-fee-route-twap-the-only-price-that-values-anything), and it fails
   closed: a query error, a zero or unparseable price, or a price above the
   plausibility ceiling reverts the pre-threshold commit; the route is
   **live-probed** at factory instantiate and at every config propose/apply.
@@ -597,8 +700,12 @@ enforce_liquidity_breaker(storage, querier, pool_id, bluechip_denom)?;
   handlers only message chain modules (bank, TokenFactory, GAMM,
   poolmanager), none of which call back into the contract.
 - **Strict fund handling** — `must_pay` on every commit/swap rejects
-  multi-denom or wrong-amount attachments, so no stray coins are ever
-  absorbed.
+  multi-denom or wrong-amount attachments, and `WithdrawCommit` rejects any
+  attached coins. The other messages (`ContinueDistribution`, the claims,
+  `RetryFactoryNotify`, `SelfRecoverDistribution` and the admin forwards) do
+  **not** inspect attached funds: coins attached to them, or sent to the pool
+  by a plain bank transfer, stay in the contract and nothing pays them back.
+  Never attach funds to those calls.
 - **Strict messages** — a pool rejects any execute message that carries a
   field it does not define. A misspelt `transaction_deadline`, `max_spread`
   or `to` fails the transaction before funds move, instead of being dropped
@@ -610,8 +717,9 @@ enforce_liquidity_breaker(storage, querier, pool_id, bluechip_denom)?;
   once.
 - **Distribution isolation** — each per-committer mint is a `reply_always`
   SubMsg; a single failing recipient lands in `FAILED_MINTS` (claimable via
-  `ClaimFailedDistribution`) instead of reverting the batch. Stalls recover
-  via admin (`RecoverPoolStuckStates`, 1h) or anyone
+  `ClaimFailedDistribution`, to the committer's own address or, with the
+  optional `recipient`, to another wallet) instead of reverting the batch.
+  Stalls recover via admin (`RecoverPoolStuckStates`, 1h) or anyone
   (`SelfRecoverDistribution`, 7d).
 - **Rate limits & spam** — 13s per-wallet cooldown on DIRECT commit/swap
   calls only (router-routed swaps, native Osmosis trades and additional
@@ -633,11 +741,11 @@ enforce_liquidity_breaker(storage, querier, pool_id, bluechip_denom)?;
 
 ---
 
-## The fee-route TWAP (the only price read)
+## The fee-route TWAP (the only price that values anything)
 
 **No oracle prices the threshold** — it is native-denominated, so no commit
-is ever "valued". The protocol does have exactly one price read, in
-`factory/src/fee_twap.rs`, and it prices exactly one thing: the native budget
+is ever "valued". Exactly one price in the protocol sizes funds, in
+`factory/src/fee_twap.rs`, and it sizes exactly one thing: the native budget
 for the ~$20 cross-denom GAMM creation-fee swap at threshold crossing. It is a
 chain-module read (`x/twap` on the factory's `pricing_pool_id`), so there is
 no keeper and no external feed — but it IS a live dependency: every
@@ -657,6 +765,13 @@ let resp = TwapQuerier::new(&deps.querier)
         Some(osmosis_std::shim::Timestamp { seconds: start as i64, nanos: 0 }),
     )?;
 ```
+
+Where the creation fee is in OSMO itself (osmo-test-5, with a factory config
+that names no quote-coin fee), there is nothing to convert and the TWAP is
+not read. Swaps also read this pool's
+own market — a quote and its reserves — but only to protect the trade being
+made, never to value funds; those reads are listed under
+[what the pool reads from the chain](#what-the-pool-reads-from-the-chain).
 
 Every failure **fails closed** — a pre-threshold commit that cannot budget
 the fee safely reverts rather than mis-budgeting:
@@ -734,6 +849,31 @@ Integrators read the same context the pools use:
 
 ---
 
+## What the pool reads from the chain
+
+Apart from the messages it is sent and the block time, everything the pool
+contract reads from outside its own storage is a query to a chain module or
+to the factory. There is no off-chain feed and no keeper-supplied value.
+
+| Read | Query | Used by | If it fails |
+|---|---|---|---|
+| Creation-fee budget: OSMO per fee coin, 600s TWAP of the pricing pool | `x/twap` arithmetic TWAP, through the factory's `CommitContext` | every pre-threshold commit, when the creation fee (live or configured) is in the quote coin | the commit reverts |
+| Live pool-creation fee coin | `x/poolmanager` params | the crossing, and the call that opens the pool | falls back to the factory's configured fee at crossing, and to the coin secured at crossing when the pool opens |
+| Expected output of a swap on **this** pool | `x/poolmanager` `EstimateSwapExactAmountIn` | every `SimpleSwap` and post-threshold commit (the estimate floor); the `simulation` query | in a swap it is treated as zero, so only the caller's `belief_price` floor applies, and a swap whose floor would be zero is refused; the `simulation` query returns an error |
+| **This** pool's reserves | `x/poolmanager` `TotalPoolLiquidity` | the circuit breaker; the `pool_state` / `pool_info` queries | the breaker is skipped for that transaction; the queries report zero |
+| **This** pool's spot price | `x/poolmanager` `SpotPrice` | the `simulation` query only, to report `spread_amount` | `spread_amount` is reported as zero |
+| The pool contract's own balances | `x/bank` balance | the call that opens the pool (is a non-OSMO fee coin still held, and how much is surplus); the emergency drain (what there is to sweep) | treated as zero |
+| Factory context | `CommitContext`, `RegisteredRouter`, `EmergencyWithdrawDelaySeconds`, `BluechipWalletAddress` | commits; null-`belief_price` swaps; arming a drain; the recipient of a drain and of the protocol's tokens when the pool opens | commits, null-belief swaps and arming revert; the recipient falls back to the protocol wallet recorded when the pool was created |
+
+Only the first row puts a value on anything using a price from a *different*
+market. The estimate, the reserves and the spot price are this pool's own
+state on Osmosis, read to protect or describe a trade on that same pool. The
+contract does no AMM math of its own: what a swap pays is decided by the GAMM
+pool. The contract only sets the minimum output it will accept and forwards
+what the pool returns.
+
+---
+
 ## Token economics
 
 Each pool's supply is **1,200,000** creator tokens (6-dec ⇒
@@ -753,7 +893,7 @@ and the current code has no other mint path:
 
 ```
 Commit (1000 OSMO)
-  ├─ 1%  (10)  → protocol wallet
+  ├─ 1%  (10)  → protocol wallet (pre-threshold, part of it is held in the pool toward the GAMM creation fee)
   ├─ 5%  (50)  → creator wallet
   └─ 94% (940) → ledger (pre-threshold)  |  AMM buy (post-threshold)
 ```
@@ -780,6 +920,16 @@ evenly divisible commits:
 | Protocol tokens, minted when the pool opens | 25,000 |
 | Committer tokens, minted in batches before the pool opens | 500,000 |
 
+**Opening price.** The pool is created 50/50 from the two seeded amounts, so
+its first price is simply `seeded OSMO ÷ seeded tokens`. With the launch
+config that is 470,000 ÷ 350,000 ≈ **1.343 OSMO per token**, while committers
+received theirs at 500,000 OSMO ÷ 500,000 tokens = **1 OSMO per token**,
+commit fees included. (When the seed cap is below the net raise, the token
+side is reduced in the same proportion, so the opening price is unchanged.)
+Nothing in the contract sets or defends a price after that. The pool is an
+ordinary constant-product market with the swap fee above, no exit fee and no
+pool governor, so its parameters cannot be changed once it exists.
+
 Things a committer should know before funding:
 
 - **A commit is locked in for 18 months.** It cannot be cancelled. If the
@@ -791,8 +941,11 @@ Things a committer should know before funding:
   [withdrawing from a pool that never crossed](#withdrawing-from-a-pool-that-never-crossed).
   Once a pool crosses, commits are final.
 - The creator's 325,000 tokens are not vested. They are minted in the same
-  transaction that opens the pool, after every committer has received
-  theirs, so creator and committers can first trade at the same moment.
+  transaction that opens the pool, after every committer's payout has been
+  processed, so nobody can trade on the official pool before that
+  transaction. It does not make the first trade simultaneous: the opening
+  call is permissionless, and whoever submits it can place a swap right
+  behind it in the same transaction.
 - An emergency drain between the crossing and the pool opening is terminal:
   the pool is never created and the creator / protocol / pool-seed tokens
   are never minted. Committers can still claim their airdrop.
@@ -847,13 +1000,24 @@ the pool contract if everyone withdraws.
 | Recover stuck pool state | factory admin | **none** | cursor/flag resets only; moves no funds |
 | Emergency withdraw — arm | factory admin | **none** | pauses the pool immediately; post-threshold pools only |
 | Emergency withdraw — drain | factory admin | **6h–7d after arming (24h default)** | must execute within 7 days of becoming executable, otherwise cancel and re-arm; sends the pool's LP shares and residual balances to the protocol wallet. Before the pool has opened there are no LP shares, so this is the raised OSMO itself plus any held creation-fee coin |
-| Emergency withdraw — cancel | factory admin | none | restores the pause state from before arming |
+| Emergency withdraw — cancel | factory admin | none | restores the pause state from before arming; a `Pause` sent while the withdraw was armed is not kept |
 | Factory config (fees, threshold, wallet, fee route, delays, pool code id) | factory admin | **48h**, apply within 7d | threshold/fees/caps apply to pools created afterwards; wallet and fee route apply to existing pools too |
 | Per-pool config (min commits, cooldown, swap fee) | factory admin | **48h**, apply within 7d | the swap fee can only be changed before the pool's native pool is created |
 | Register router | factory admin | **48h**, apply within 7d | |
 | Upgrade pools to new code | factory admin | **48h** to start (within 7d) | later batches of a started upgrade have **no** expiry; paused pools are skipped until unpaused |
 | Router config (admin, factory) | router admin | **48h** | no apply expiry |
 | Migrate the **factory** itself | chain-level migrate admin (`ADMIN_MULTISIG`) | **none on-chain** | new factory code can change or remove every delay in this table |
+
+**What a pause stops.** A pause (and arming an emergency withdraw, which
+pauses) stops `Commit` in every phase, `SimpleSwap`, `ContinueDistribution`
+— both the batches and the call that opens the pool — and
+`ClaimFailedDistribution`. It does **not** stop `WithdrawCommit`,
+`ClaimCreatorExcessLiquidity`, `RetryFactoryNotify`,
+`SelfRecoverDistribution` (a cursor reset that mints nothing), any query, or
+anything done directly on the native Osmosis pool. After a drain the pool
+stays paused for good, and `ClaimFailedDistribution` is let through again so
+committers can still collect. Whatever the reason for the pause, the error
+returned reads "paused due to low liquidity".
 
 Reading this table honestly:
 
@@ -889,10 +1053,12 @@ Reading this table honestly:
 The crossing **queues** the 500k airdrop; it pays nobody directly. The
 protocol keeper (`keepers/`, `npm run distribution-keeper`) — the protocol's
 **only** standing off-chain job — calls the permissionless
-`ContinueDistribution` until the ledger drains (≤40 recipients/tx,
-gas-adaptive, 5s per-caller cooldown). There is no keeper bounty. Once the
-ledger is empty, one further `ContinueDistribution` call opens the pool
-(below); the keeper makes it as part of the same loop.
+`ContinueDistribution` until the ledger drains (40 recipients per
+transaction, in address order, 5s per-caller cooldown). There is no keeper
+bounty. Each committer receives `floor(their OSMO × 500,000 ÷ threshold)`
+tokens; the few base units lost to rounding are minted to the creator with
+the final batch. Once the ledger is empty, one further `ContinueDistribution`
+call opens the pool (below); the keeper makes it as part of the same loop.
 
 If a pool is emergency-drained before the distribution has finished, the
 batch loop never runs again, but nobody loses their airdrop: each remaining
@@ -911,9 +1077,11 @@ remaining) until that call succeeds, so the keeper and
 
 If the keeper lags, the launch simply waits until someone (anyone) calls
 `ContinueDistribution`; a batch stalled for more than 24h needs the admin
-(`RecoverPoolStuckStates`, after 1h) or anyone (`SelfRecoverDistribution`,
-after 7d) to restart it first. The pool-opening call itself is not subject
-to the stall timeout.
+(`RecoverPoolStuckStates`, once an hour has passed without progress or after
+five consecutive empty batches) or anyone (`SelfRecoverDistribution`, after
+7d) to restart it first. A restart only resets the cursor; nobody is paid
+twice, because each ledger row is deleted as it is paid. The pool-opening
+call itself is not subject to the stall timeout.
 
 Committers who have already received tokens could in principle trade them
 between themselves or create their own pool before the official one opens;
@@ -946,7 +1114,22 @@ exists until every committer has been paid.
 { "emergency_withdraw_status": {} } // armed drain (executable-from / expires-at) + drained flag
 { "commit_withdraw_info": { "wallet": "osmo1..." } } // 18-month unlock time + what the wallet would get back
 { "analytics": {} }                 // volume/commit/swap counters for indexers
+
+{ "pool_state": {} }                // live reserves of the native pool, read from x/poolmanager (zero before it opens)
+{ "committing_info": { "wallet": "osmo1..." } }  // that wallet's commit record, or null
+{ "last_commited": { "wallet": "osmo1..." } }    // has_committed + last payment (`last_committed` is accepted too)
+{ "pool_commits": { "pool_contract_address": "osmo1...", "min_payment_native": null,
+                    "after_timestamp": null, "start_after": null, "limit": 30 } }  // paged committer list (limit ≤ 100)
+{ "fee_info": {} }                  // the two commit fee rates + the creator and protocol wallets recorded at creation
+{ "factory_notify_status": {} }     // whether the crossing notification to the factory is waiting for a retry
+{ "is_paused": {} }                 // true while paused, including an armed or executed emergency withdraw
+{ "pair": {} }                      // the two assets and the pool contract address
 ```
+
+`simulation` quotes with `x/poolmanager`'s `EstimateSwapExactAmountIn`, so
+`return_amount` already has the pool's swap fee taken out; `commission_amount`
+is always zero and `spread_amount` is the gap to the pool's spot price. A
+commit record is removed when its owner uses `WithdrawCommit`.
 
 Factory: `{ "pools": { "start_after": null, "limit": 30 } }` pages the registry;
 `{ "pool_by_address": { "pool_addr": "osmo1..." } }` is the authoritative
@@ -967,15 +1150,19 @@ pending per-pool config updates.
 | GAMM swap fee (LP) | 0.3% default (0.1%–10% bounds); adjustable only **before** the native pool is created, fixed afterwards | `DEFAULT_LP_FEE` → pool `swap_fee` |
 | Min commit (pre / post) | 115 OSMO / 25 OSMO (ceiling 25,000 OSMO) | `DEFAULT_MIN_COMMIT_NATIVE_*` |
 | Circuit-breaker floor | OSMO side at 25% of its seed (creator-token side not checked) | `BREAKER_FLOOR_PERCENT` |
-| Commit/swap cooldown | 13 s / wallet on direct calls (router-routed and native trades not limited) | `DEFAULT_SWAP_RATE_LIMIT_SECS` |
+| Commit/swap cooldown | 13 s / wallet on direct calls (router-routed and native trades not limited); per-pool tunable 0–24 h | `DEFAULT_SWAP_RATE_LIMIT_SECS` |
+| Slippage tolerance (`max_spread`) | 0.5% default; 5% cap (10% with `allow_high_max_spread`, `SimpleSwap` only) | `DEFAULT_SLIPPAGE` |
+| Native pool shape | 50/50 weights, exit fee 0, no pool governor | `create_balancer_pool_msg` |
+| Commit withdrawal unlock | 548 days after pool creation; uncrossed pools only | `COMMIT_WITHDRAW_LOCK_SECONDS` |
 | Max OSMO lock per pool | config; mainnet sets it to the full threshold (500,000 OSMO) so the whole net raise is seeded and no creator excess arises | `max_bluechip_lock_per_pool` |
 | Creator excess lock | 7 days (config), then claim once | `CreatorExcessLiquidity.unlock_time` |
 | Fee-TWAP window | 600 s trailing | `FEE_TWAP_WINDOW_SECONDS` |
 | Fee-TWAP plausibility ceiling | 1,000 uosmo / fee base unit | `MAX_NATIVE_PER_FEE_UNIT` |
+| Fee-swap margin | 20% over the TWAP budget, clamped to the retained reserve | `FEE_SWAP_MARGIN_BPS` |
 | GAMM creation fee | live x/poolmanager param (osmosis-1: 20 alloyed USDC; swapped from the 1%-retention reserve at crossing and held until the pool opens, spend clamped to that reserve) | funded from the 1% reserve |
 | Admin timelock | 48 h on config / pool-config / router / upgrade proposals; apply expires 7 d after the timelock (upgrade continuation batches and router config do not expire). Pause, unpause and recovery are immediate | `ADMIN_TIMELOCK_SECONDS` / `ADMIN_APPLY_WINDOW_SECONDS` |
 | Emergency-withdraw delay | 6 h – 7 d (24 h default); the armed drain must execute within 7 d | factory config / `EMERGENCY_WITHDRAW_EXECUTION_WINDOW_SECONDS` |
-| Distribution batch | ≤40 / tx; admin recover 1h / public 7d | `MAX_DISTRIBUTIONS_PER_TX` |
+| Distribution batch | 40 / tx; 5 s per-caller cooldown; refused after 24 h without progress until restarted (admin after 1 h or 5 empty batches / public after 7 d) | `MAX_DISTRIBUTIONS_PER_TX` / `DISTRIBUTION_STALL_TIMEOUT_SECONDS` |
 | Creator token decimals | 6 (enforced) | `validate_creator_token_info` |
 
 ---
@@ -1034,7 +1221,7 @@ cargo fmt --all -- --check
 make optimize-all                           # deterministic wasm → artifacts/*.wasm
 ```
 
-Current suite: **creator-pool 173, factory 108, router 24, pool-core 8**
+Current suite: **creator-pool 182, factory 108, router 24, pool-core 8**
 (includes the crossing-conservation property test). Ship the factory **`prod`**
 optimizer build only (real 48h timelocks); the `integration_short_timing`
 build is for shell tests and is CI-guarded against shipping.
