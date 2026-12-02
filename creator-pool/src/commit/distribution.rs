@@ -167,10 +167,10 @@ pub fn execute_continue_distribution(
     let (mint_submsgs, processed_count): (Vec<SubMsg>, u32) =
         process_distribution_batch(deps.storage, &pool_info, &env)?;
 
-    // process_distribution_batch may have either removed the state
-    // entirely (genuine completion) or flipped is_distributing=false
-    // (recovery path after repeated failures). Treat both as "stop
-    // calling this pool" from the keeper's perspective.
+    // process_distribution_batch either removed the state entirely
+    // (nothing left to do) or kept a settled record while the pool
+    // still awaits its seeding call. Report complete only when the
+    // state says so.
     let (remaining_after, is_complete) = match DISTRIBUTION_STATE.may_load(deps.storage)? {
         None => (0u32, true),
         Some(d) => (d.distributions_remaining, !d.is_distributing),

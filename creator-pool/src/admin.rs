@@ -284,7 +284,16 @@ fn recover_distribution(
                 .is_none();
 
             let remaining = if ledger_empty {
-                DISTRIBUTION_STATE.remove(storage);
+                // Ledger drained — but while PENDING_POOL_SEED is set the
+                // pool still needs one more ContinueDistribution to seed
+                // and open. Keep a settled DISTRIBUTION_STATE in that case
+                // (as the batch path does) so keepers polling the
+                // DistributionState query don't stop one call short of
+                // opening the pool; remove it only when nothing is left
+                // to do.
+                if crate::state::PENDING_POOL_SEED.may_load(storage)?.is_none() {
+                    DISTRIBUTION_STATE.remove(storage);
+                }
                 0u32
             } else {
                 let count = COMMITTER_COUNT.may_load(storage)?.unwrap_or(0);
@@ -398,7 +407,12 @@ pub fn execute_self_recover_distribution(
         .is_none();
 
     let remaining = if ledger_empty {
-        DISTRIBUTION_STATE.remove(deps.storage);
+        // Same rule as the admin recovery above: while PENDING_POOL_SEED
+        // is set, keep a settled state so keepers keep calling until the
+        // pool actually seeds and opens.
+        if crate::state::PENDING_POOL_SEED.may_load(deps.storage)?.is_none() {
+            DISTRIBUTION_STATE.remove(deps.storage);
+        }
         0u32
     } else {
         let count = COMMITTER_COUNT.may_load(deps.storage)?.unwrap_or(0);

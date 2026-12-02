@@ -280,7 +280,15 @@ pub fn execute(
                 max_spread,
             )
         }
-        ExecuteMsg::ContinueDistribution {} => execute_continue_distribution(deps, env, info),
+        ExecuteMsg::ContinueDistribution {} => {
+            // Permissionless keeper call that sends nothing back to the
+            // caller: attached coins would be absorbed into the contract
+            // (recoverable only by drain). Reject them.
+            cw_utils::nonpayable(&info).map_err(|e| {
+                ContractError::Std(StdError::generic_err(e.to_string()))
+            })?;
+            execute_continue_distribution(deps, env, info)
+        }
 
         // --- Swap (routes through the native pool via reply) ---
         ExecuteMsg::SimpleSwap {
@@ -352,12 +360,17 @@ pub fn execute(
             // must remain reachable even after a drain (which also leaves
             // the pool paused). We therefore do NOT gate on
             // `check_pool_writable` (ensure_not_drained + not-paused) here;
-            // the handler itself still enforces creator-only + unlock-time,
-            // and runs under the reentrancy guard.
+            // the handler itself still enforces creator-only + unlock-time.
             execute_claim_creator_excess(deps, env, info, transaction_deadline)
         }
 
-        ExecuteMsg::RetryFactoryNotify {} => execute_retry_factory_notify(deps, env, info),
+        ExecuteMsg::RetryFactoryNotify {} => {
+            // Same rule: permissionless retry, no funds expected.
+            cw_utils::nonpayable(&info).map_err(|e| {
+                ContractError::Std(StdError::generic_err(e.to_string()))
+            })?;
+            execute_retry_factory_notify(deps, env, info)
+        }
         ExecuteMsg::SelfRecoverDistribution {} => {
             execute_self_recover_distribution(deps, env, info)
         }
@@ -659,6 +672,20 @@ pub fn migrate(deps: DepsMut, _env: Env, msg: MigrateMsg) -> Result<Response, Co
             })?;
         }
         MigrateMsg::UpdateVersion {} => {}
+    }
+
+    // Backfill for pools instantiated from code that predates
+    // `POOL_CREATED_AT`: without a value, `WithdrawCommit` and
+    // `CommitWithdrawInfo` would error forever, silently voiding the
+    // advertised 18-month committer exit on migrated pools. Stamping
+    // migration time is CONSERVATIVE — the pool is strictly older, so the
+    // exit unlocks no earlier than promised. (`COMMIT_NET_LEDGER` is
+    // deliberately NOT backfilled here: synthesizing net amounts risks
+    // wrong refunds; `execute_withdraw_commit` instead refuses when a
+    // gross row exists without a net row, so pre-migration committers on
+    // such pools fail closed rather than withdraw zero.)
+    if crate::state::POOL_CREATED_AT.may_load(deps.storage)?.is_none() {
+        crate::state::POOL_CREATED_AT.save(deps.storage, &_env.block.time)?;
     }
 
     set_contract_version(deps.storage, CONTRACT_NAME, CONTRACT_VERSION)?;

@@ -205,8 +205,10 @@ pub const IS_THRESHOLD_HIT: Item<bool> = Item::new("threshold_hit");
 /// exact `(bluechip, creator)` amounts passed to `MsgCreateBalancerPool`
 /// AFTER the creation-fee adjustment. This is the reference point
 /// for the relative circuit breaker: a swap reverts (per-tx, no latched
-/// pause) if EITHER side of the live native pool has fallen below
-/// `BREAKER_FLOOR_PERCENT`% of its seeded amount here. Unset until the
+/// pause) if the BLUECHIP side of the live native pool has fallen below
+/// `BREAKER_FLOOR_PERCENT`% of its seeded amount here (one-directional:
+/// the creator side is not gated — it legitimately shrinks as the token
+/// appreciates). Unset until the
 /// pool crosses its threshold (no native pool exists before then).
 pub const SEED_LIQUIDITY: Item<(Uint128, Uint128)> = Item::new("seed_liquidity");
 

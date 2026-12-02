@@ -121,6 +121,18 @@ pub struct PendingPoolSeed {
     /// fee is non-native, or the retained native amount otherwise. `None`
     /// when the chain charged no fee at crossing.
     pub fee_coin_held: Option<cosmwasm_std::Coin>,
+    /// Portion of `fee_coin_held` that was funded by the SEED (the
+    /// crossing-time shortfall on a native-denominated fee: committers'
+    /// raise, not protocol revenue). If the chain fee drops before
+    /// seeding, any fee leftover is restored to the seed up to this
+    /// amount FIRST; only the remainder is protocol revenue remittable
+    /// to the bluechip wallet. Zero on the cross-denom path (the swap is
+    /// hard-clamped to the reserve, so the seed never funds the fee).
+    /// `serde(default)` keeps any pre-field pending record parseable —
+    /// defaulting to zero remits nothing extra (fail-safe: dust stays in
+    /// the contract rather than seed funds leaking to the wallet).
+    #[serde(default)]
+    pub fee_from_seed: Uint128,
 }
 
 /// Cursor + accounting for the post-threshold distribution batch loop.

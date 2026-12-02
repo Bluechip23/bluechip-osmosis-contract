@@ -22,7 +22,7 @@
 //! query: this is the committer's guaranteed exit, so neither a paused
 //! pool nor a broken fee route can block it.
 
-use cosmwasm_std::{BankMsg, Coin, DepsMut, Env, MessageInfo, Response};
+use cosmwasm_std::{BankMsg, Coin, DepsMut, Env, MessageInfo, Response, StdError};
 
 use crate::asset::get_native_denom;
 use crate::error::ContractError;
@@ -54,9 +54,19 @@ pub fn execute_withdraw_commit(
         .ok_or_else(|| ContractError::NoCommitToWithdraw {
             user: info.sender.to_string(),
         })?;
+    // A gross row WITHOUT a net row means this committer predates the
+    // net ledger (a pool migrated from older code). Refusing is the only
+    // safe answer: proceeding with a defaulted zero would delete their
+    // ledger entitlement and refund nothing — a silent forfeiture.
     let net = COMMIT_NET_LEDGER
         .may_load(deps.storage, &info.sender)?
-        .unwrap_or_default();
+        .filter(|n| !n.is_zero())
+        .ok_or_else(|| {
+            ContractError::Std(StdError::generic_err(
+                "withdraw unavailable: this commitment predates the net-refund ledger \
+                 (pool migrated from older code); contact the operator",
+            ))
+        })?;
 
     // Remove the committer everywhere before paying out (one-shot).
     COMMIT_LEDGER.remove(deps.storage, &info.sender);

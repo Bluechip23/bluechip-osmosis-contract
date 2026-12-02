@@ -485,6 +485,11 @@ pub fn trigger_threshold_payout(
             seed_osmo,
             seed_creator,
             fee_coin_held: fee_coin.clone(),
+            // Non-zero only on the native-fee shortfall path: this part
+            // of the held fee is committers' raise, not protocol
+            // revenue. The deferred seeding restores it to the seed
+            // before remitting any fee leftover to the wallet.
+            fee_from_seed: shortfall,
         },
     )?;
 
@@ -598,7 +603,12 @@ pub fn build_pool_seed(
 
     // Whatever part of the fee coin secured at crossing the chain will NOT
     // charge now (the fee was lowered, removed or re-denominated since) is
-    // protocol fee revenue: remit it rather than leave it stranded.
+    // split by PROVENANCE: the `fee_from_seed` portion (a crossing-time
+    // native-fee shortfall) came from committers' raise and is restored
+    // to the seed; only the remainder is protocol fee revenue remitted
+    // to the bluechip wallet. Without the split, a chain-governance fee
+    // decrease between crossing and seeding would leak raise funds to
+    // the protocol wallet.
     let fee_surplus_remit: Option<CosmosMsg> = match &pending.fee_coin_held {
         None => None,
         Some(held) => {
@@ -608,6 +618,11 @@ pub fn build_pool_seed(
                 .map(|f| f.amount)
                 .unwrap_or_default();
             let mut surplus = held.amount.saturating_sub(charged_now);
+            if held.denom == bluechip_denom && !pending.fee_from_seed.is_zero() {
+                let seed_restore = surplus.min(pending.fee_from_seed);
+                seed_osmo = seed_osmo.checked_add(seed_restore)?;
+                surplus = surplus.saturating_sub(seed_restore);
+            }
             if held.denom != bluechip_denom {
                 // Never promise more of a foreign coin than is actually here.
                 let balance = querier

@@ -982,6 +982,11 @@ async function checkPoolStatus(poolAddress) {
     });
 
     // status is either "fully_committed" or { in_progress: { raised: "...", target: "..." } }
+    // NOTE: "fully_committed" means the threshold was crossed — it does NOT
+    // yet mean trading is open. The pool opens only after the committer
+    // airdrop finishes. Treat (fully_committed && native_pool_id == null,
+    // via the native_pool_id query) as "opening soon — distribution in
+    // progress"; show trading UI only once native_pool_id is set.
     // raised/target are micro-OSMO (6 decimals): the gross OSMO committed
     // so far, and the pool's OSMO commit threshold.
     if (status === "fully_committed") {

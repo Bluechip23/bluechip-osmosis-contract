@@ -504,6 +504,7 @@ fn test_pre_seed_drain_sweeps_the_held_foreign_fee_coin() {
                 seed_osmo: Uint128::new(1_000),
                 seed_creator: Uint128::new(1_000),
                 fee_coin_held: Some(Coin::new(20_000_000u128, USDC)),
+                fee_from_seed: Uint128::zero(),
             },
         )
         .unwrap();

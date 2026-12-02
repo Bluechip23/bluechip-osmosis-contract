@@ -549,6 +549,7 @@ fn pool_seed_requires_the_non_native_fee_coin_to_be_held() {
             denom: USDC.to_string(),
             amount: Uint128::new(20_000_000),
         }),
+        fee_from_seed: Uint128::zero(),
     };
     let keeper = || message_info(&Addr::unchecked("keeper"), &[]);
 
@@ -610,6 +611,7 @@ fn creator_excess_claim_waits_for_pool_seed_unless_drained() {
                 seed_osmo: Uint128::new(1),
                 seed_creator: Uint128::new(1),
                 fee_coin_held: None,
+                fee_from_seed: Uint128::zero(),
             },
         )
         .unwrap();
