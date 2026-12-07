@@ -83,7 +83,7 @@ const Liquidity = ({ client, address }: LiquidityProps) => {
 
             const npid = await client.queryContractSmart(poolAddr, { native_pool_id: {} });
             if (!npid?.pool_id || !npid?.lp_share_denom) {
-                throw new Error('pool has not crossed its threshold yet — no native pool to LP against');
+                throw new Error('no native pool to LP against yet — the pool has not crossed its threshold, or is still distributing tokens to committers');
             }
             const poolId: string = String(npid.pool_id);
             const lpDenom: string = npid.lp_share_denom;

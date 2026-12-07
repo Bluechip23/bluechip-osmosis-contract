@@ -21,6 +21,13 @@ const Commit = ({ client, address }: CommitProps) => {
     const [status, setStatus] = useState('');
     const [txHash, setTxHash] = useState('');
     const [copySuccess, setCopySuccess] = useState(false);
+    const [withdrawInfo, setWithdrawInfo] = useState<{
+        unlock_time: string;
+        withdrawals_open: boolean;
+        committed: string;
+        refundable: string;
+    } | null>(null);
+    const [withdrawStatus, setWithdrawStatus] = useState('');
 
     const handleSubscribe = async () => {
         if (!client || !address || !targetContractAddress) {
@@ -60,6 +67,14 @@ const Commit = ({ client, address }: CommitProps) => {
             // Pre-threshold commits do not swap and leave belief_price null.
             let beliefPrice: string | null = null;
             if (isThresholdCrossed) {
+                // A crossed pool may still be distributing tokens to its
+                // committers — post-threshold commits are refused until that
+                // completes, so surface the precise reason before quoting.
+                const dist = await client.queryContractSmart(targetContractAddress, { distribution_state: {} });
+                if (dist) {
+                    setStatus('Error: this pool is still distributing tokens to its committers — commits reopen once the distribution completes.');
+                    return;
+                }
                 const sim = await client.queryContractSmart(targetContractAddress, {
                     simulation: {
                         offer_asset: {
@@ -133,6 +148,52 @@ const Commit = ({ client, address }: CommitProps) => {
         setTimeout(() => setCopySuccess(false), 2000);
     };
 
+    // `commit_withdraw_info { wallet }` — when withdrawals unlock for this
+    // pool (creation + 18 months) and what this wallet would get back.
+    const handleCheckWithdraw = async () => {
+        if (!client || !targetContractAddress) {
+            setWithdrawStatus('Please connect wallet and set contract address');
+            return;
+        }
+        try {
+            setWithdrawStatus('Checking...');
+            const info = await client.queryContractSmart(targetContractAddress, {
+                commit_withdraw_info: { wallet: address || null }
+            });
+            setWithdrawInfo(info);
+            setWithdrawStatus('');
+        } catch (err) {
+            setWithdrawInfo(null);
+            setWithdrawStatus('Error: ' + explainContractError(err).message);
+        }
+    };
+
+    // `withdraw_commit {}` — take back the net (post-fee) contribution from a
+    // pool that has NOT crossed its threshold, once the pool is 18 months
+    // old. One-shot; takes no funds; closed for good once the pool crosses.
+    const handleWithdrawCommit = async () => {
+        if (!client || !address || !targetContractAddress) {
+            setWithdrawStatus('Please connect wallet and set contract address');
+            return;
+        }
+        try {
+            setWithdrawStatus('Withdrawing...');
+            const result = await client.execute(
+                address,
+                targetContractAddress,
+                { withdraw_commit: {} },
+                stdFee('400000'),
+                'Withdraw Commit',
+                []
+            );
+            setWithdrawStatus(`Success! Tx Hash: ${result.transactionHash}`);
+            setWithdrawInfo(null);
+        } catch (err) {
+            console.error('Withdraw error:', err);
+            setWithdrawStatus('Error: ' + explainContractError(err).message);
+        }
+    };
+
     return (
         <Card sx={{ mb: 2 }}>
             <CardContent>
@@ -141,6 +202,7 @@ const Commit = ({ client, address }: CommitProps) => {
                 <Tabs value={tab} onChange={(e, v) => setTab(v)} sx={{ mb: 2 }}>
                     <Tab label="Subscribe" />
                     <Tab label="Progress" />
+                    <Tab label="Withdraw" />
                 </Tabs>
 
                 {tab === 0 && (
@@ -220,6 +282,57 @@ const Commit = ({ client, address }: CommitProps) => {
 
                 {tab === 1 && (
                     <CommitTracker client={client} address={address} contractAddress={targetContractAddress} />
+                )}
+
+                {tab === 2 && (
+                    <Box sx={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <Typography variant="body2" color="text.secondary">
+                            If a pool has not reached its funding goal 18 months after it
+                            was created, you can take back your net contribution (the
+                            commit fees already paid out are not refunded). Withdrawals
+                            close for good once a pool crosses its threshold.
+                        </Typography>
+                        <TextField
+                            label="Contract Address (Creator Pool Address)"
+                            value={targetContractAddress}
+                            onChange={(e) => setTargetContractAddress(e.target.value)}
+                            placeholder="osmo1..."
+                            helperText="Address of the pool contract"
+                        />
+                        <Button variant="outlined" onClick={handleCheckWithdraw}>
+                            Check Withdrawal Status
+                        </Button>
+                        {withdrawInfo && (
+                            <Box sx={{ p: 2, bgcolor: 'info.light', borderRadius: 1 }}>
+                                <Typography variant="body2">
+                                    Withdrawals open: {withdrawInfo.withdrawals_open ? 'Yes' : 'No'}
+                                </Typography>
+                                <Typography variant="body2">
+                                    Unlocks at: {new Date(parseInt(withdrawInfo.unlock_time) / 1_000_000).toLocaleString()}
+                                </Typography>
+                                <Typography variant="body2">
+                                    Your committed total: {(parseInt(withdrawInfo.committed) / 1_000_000).toLocaleString()} OSMO
+                                </Typography>
+                                <Typography variant="body2">
+                                    Refundable (net of fees): {(parseInt(withdrawInfo.refundable) / 1_000_000).toLocaleString()} OSMO
+                                </Typography>
+                            </Box>
+                        )}
+                        <Button
+                            variant="contained"
+                            color="warning"
+                            onClick={handleWithdrawCommit}
+                            disabled={!client || !address || !targetContractAddress ||
+                                (withdrawInfo !== null && !withdrawInfo.withdrawals_open)}
+                        >
+                            Withdraw Commit
+                        </Button>
+                        {withdrawStatus && (
+                            <Alert severity={withdrawStatus.includes('Success') ? 'success' : withdrawStatus.includes('Error') ? 'error' : 'info'}>
+                                {withdrawStatus}
+                            </Alert>
+                        )}
+                    </Box>
                 )}
             </CardContent>
         </Card>

@@ -64,14 +64,35 @@ const Swap = ({ client, address, contractAddress }: SwapProps) => {
 
             // Fix belief_price from a live quote so a front-run that moves
             // the pool reverts the swap instead of filling at a worse price.
-            let beliefPrice: string | null = null;
-            const sim = await client.queryContractSmart(targetContractAddress, {
-                simulation: { offer_asset: offerAsset }
-            });
-            const expectedOut = Number(sim?.return_amount ?? 0);
-            if (Number.isFinite(expectedOut) && expectedOut > 0) {
+            // The pool REJECTS any direct simple_swap without a belief_price
+            // (only the registered multi-hop router is exempt), so a failed
+            // quote means the swap cannot be sent at all — fail fast with the
+            // real reason instead of submitting a doomed transaction.
+            let beliefPrice: string;
+            try {
+                const sim = await client.queryContractSmart(targetContractAddress, {
+                    simulation: { offer_asset: offerAsset }
+                });
+                const expectedOut = Number(sim?.return_amount ?? 0);
+                if (!Number.isFinite(expectedOut) || expectedOut <= 0) {
+                    throw new Error('simulation returned no output');
+                }
                 // belief_price = offer / expected_out (offer-per-ask).
                 beliefPrice = (Number(amountInMicroUnits) / expectedOut).toFixed(18);
+            } catch (quoteErr) {
+                // Most common cause: the pool crossed its threshold but the
+                // committer distribution has not finished, so trading is not
+                // open yet (DistributionInProgress). Check for that state to
+                // give the precise reason.
+                try {
+                    const dist = await client.queryContractSmart(targetContractAddress, { distribution_state: {} });
+                    if (dist) {
+                        setStatus('Error: this pool is still distributing tokens to its committers — trading opens once the distribution completes.');
+                        return;
+                    }
+                } catch { /* fall through to the generic message */ }
+                setStatus('Error: could not quote this swap (pool not open for trading yet, or no liquidity). ' + explainContractError(quoteErr).message);
+                return;
             }
 
             const msg = {
