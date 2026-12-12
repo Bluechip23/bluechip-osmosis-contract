@@ -194,8 +194,30 @@ upload_wasm() {
 # Each code ID resolves in priority order:
 #   state file (resume) > env file (gov mode / manual pin) > fresh upload
 resolve_code_id() {
-    local var="$1" file="$2" label="$3"
+    local var="$1" file="$2" label="$3" vestigial="${4:-}"
     local current="${!var:-}"
+    if [ -n "$current" ] && [ -n "$vestigial" ]; then
+        # Vestigial ids (CW20/CW721): stored on FactoryInstantiate but read
+        # by nothing — no CW20/CW721 contract is ever instantiated (the
+        # creator token is a TokenFactory denom). On a gov-gated chain the
+        # matching bytes are not stored at all, so a data_hash match is
+        # impossible by construction; require only that the id EXISTS.
+        local have
+        have="$(query_json wasm code-info "$current" 2>/dev/null \
+                | jq -r '.data_hash // .code_info.data_hash // empty')"
+        if [ -n "$have" ]; then
+            printf "      %-16s code_id=%s  (vestigial — exists on-chain, hash not checked)\n" "$label" "$current" >&2
+            echo "$current"
+            return 0
+        fi
+        if [ "$STORE_MODE" = "gov" ]; then
+            echo "error: $var=$current not found on-chain — point it at ANY existing code id" >&2
+            return 1
+        fi
+        printf "      %-16s code_id=%s  missing on-chain — re-storing\n" "$label" "$current" >&2
+        upload_wasm "$file" "$label"
+        return
+    fi
     if [ -n "$current" ]; then
         # NEVER trust a preset/stale code id blindly: verify the on-chain
         # data_hash against the local artifact. A stale id from an old
@@ -232,9 +254,9 @@ resolve_code_id() {
     upload_wasm "$file" "$label"
 }
 
-CW20_CODE_ID="$(resolve_code_id CW20_CODE_ID cw20_base.wasm 'CW20 base')"
+CW20_CODE_ID="$(resolve_code_id CW20_CODE_ID cw20_base.wasm 'CW20 base' vestigial)"
 checkpoint CW20_CODE_ID "$CW20_CODE_ID"
-CW721_CODE_ID="$(resolve_code_id CW721_CODE_ID cw721_base.wasm 'CW721 base')"
+CW721_CODE_ID="$(resolve_code_id CW721_CODE_ID cw721_base.wasm 'CW721 base' vestigial)"
 checkpoint CW721_CODE_ID "$CW721_CODE_ID"
 CREATOR_POOL_CODE_ID="$(resolve_code_id CREATOR_POOL_CODE_ID creator_pool.wasm 'Creator pool')"
 checkpoint CREATOR_POOL_CODE_ID "$CREATOR_POOL_CODE_ID"
