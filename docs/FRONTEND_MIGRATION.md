@@ -113,9 +113,10 @@ const BLUECHIP_CONFIG = {
     coinDecimals:   6,
 
     // Your contract addresses — REPLACE THESE
-    factoryAddress: "osmo1factory_address_here",        // Factory contract
-    poolAddress:    "osmo1your_pool_address_here",      // Your creator pool
-    routerAddress:  "osmo1router_address_here",         // Multi-hop router (Section 7)
+    // Live osmosis-1 contracts (factory code 1904 / router code 1903):
+    factoryAddress: "osmo13e4026ryv93zasye5p2sp3rrmtq2n89vz5dq7mdyy28z3ushquqsyqg3y4",
+    routerAddress:  "osmo1dj65w2zj2y5pam55zmdr6tteusecdkfvmg6krg947eq4n64k9dgsl5528h",
+    poolAddress:    "osmo1your_pool_address_here",      // Your creator pool — REPLACE THIS
 };
 </script>
 ```
@@ -693,7 +694,7 @@ Creator tokens never share a pool with each other — every pair trades through 
 
 > **Funds are always attached natively.** Both OSMO and creator tokens are bank coins, so whatever the first hop offers is simply attached to the `execute_multi_hop` call as `funds`. There is no CW20 `send` path.
 
-Add the router address to your config block: `routerAddress: "osmo1router_address_here"`.
+Add the router address to your config block: `routerAddress: "osmo1dj65w2zj2y5pam55zmdr6tteusecdkfvmg6krg947eq4n64k9dgsl5528h"` (the live osmosis-1 router).
 
 ```html
 <script>

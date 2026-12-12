@@ -171,7 +171,8 @@ export interface ChainConfig {
 // Live osmosis-1 deployment (factory code 1904 / creator-pool code 1906 /
 // router code 1903). Fill in from osmosis_mainnet.state after
 // deploy_osmosis.sh instantiates the contracts.
-export const MAINNET_FACTORY_ADDRESS = 'FILL_ME_FROM_osmosis_mainnet.state';
+export const MAINNET_FACTORY_ADDRESS =
+    'osmo13e4026ryv93zasye5p2sp3rrmtq2n89vz5dq7mdyy28z3ushquqsyqg3y4';
 
 // Testnet (osmo-test-5, osmo_testnet_v2 deployment) — kept for dry-runs;
 // select it with the VITE_* env vars below.
