@@ -48,6 +48,24 @@ fi
 # shellcheck disable=SC1090
 source "$ENV_FILE"
 
+# The "file" keyring backend prompts for its passphrase on EVERY osmosisd
+# invocation, and several callers here capture or discard stderr — which
+# swallows the prompt and makes the script look hung on a silent stdin
+# read. Ask once, visibly, up front (or honor a pre-set
+# $OSMOSISD_PASSPHRASE) and pipe it into every invocation.
+if [ "${KEYRING:-}" = "file" ]; then
+    if [ -z "${OSMOSISD_PASSPHRASE:-}" ]; then
+        read -r -s -p "Enter '$FROM' keyring passphrase (asked once, reused for every tx): " \
+            OSMOSISD_PASSPHRASE </dev/tty \
+            || { echo "error: no TTY to read the keyring passphrase; export OSMOSISD_PASSPHRASE instead" >&2; exit 1; }
+        echo >&2
+    fi
+    export OSMOSISD_PASSPHRASE
+    osmosisd() {
+        printf '%s\n' "$OSMOSISD_PASSPHRASE" | command osmosisd "$@"
+    }
+fi
+
 __TX_FLAGS=(
     --chain-id "$CHAIN_ID"
     --node "$NODE"
