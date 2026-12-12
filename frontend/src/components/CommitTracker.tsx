@@ -69,14 +69,14 @@ const CommitTracker: React.FC<CommitTrackerProps> = ({ client, address, contract
                     return parseInt(a.last_committed) - parseInt(b.last_committed);
                 });
 
-                // total_paid_usd / total_paid_bluechip are micro-units
-                // (6 decimals) — convert to whole dollars / OSMO once here
-                // so every figure below shares the threshold's unit.
+                // total_paid_native / total_paid_bluechip are micro-units
+                // (6 decimals) — convert to whole OSMO once here so every
+                // figure below shares the threshold's unit (also whole OSMO).
                 let cumulative = 0;
                 let bluechipTotal = 0;
                 const data = sortedCommits.map((commit) => {
-                    const value = parseInt(commit.total_paid_native);
-                    const bluechipValue = parseInt(commit.total_paid_bluechip);
+                    const value = parseInt(commit.total_paid_native) / 1_000_000;
+                    const bluechipValue = parseInt(commit.total_paid_bluechip) / 1_000_000;
                     cumulative += value;
                     bluechipTotal += bluechipValue;
 
@@ -100,7 +100,7 @@ const CommitTracker: React.FC<CommitTrackerProps> = ({ client, address, contract
         }
     };
 
-    // totalRaised is already in whole dollars (converted at fetch time),
+    // totalRaised is already in whole OSMO (converted at fetch time),
     // matching the threshold's unit.
     const displayTotal = totalRaised;
     const progress = Math.min((displayTotal / threshold) * 100, 100);

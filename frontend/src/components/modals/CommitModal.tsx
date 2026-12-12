@@ -78,6 +78,15 @@ const CommitModal: React.FC<TokenModalProps> = ({
             // Pre-threshold commits do not swap and leave belief_price null.
             let beliefPrice: string | null = null;
             if (isThresholdCrossed) {
+                // A crossed pool may still be distributing tokens to its
+                // committers — post-threshold commits are refused until that
+                // completes, so surface the precise reason before quoting.
+                const dist = await client.queryContractSmart(token.poolAddress, { distribution_state: {} });
+                if (dist) {
+                    setStatus('Error: this pool is still distributing tokens to its committers — commits reopen once the distribution completes.');
+                    setLoading(false);
+                    return;
+                }
                 const sim = await client.queryContractSmart(token.poolAddress, {
                     simulation: {
                         offer_asset: {

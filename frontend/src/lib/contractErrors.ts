@@ -58,6 +58,48 @@ const RULES: Array<{ match: RegExp; message: string; transient: boolean }> = [
         transient: true,
     },
     {
+        // Crossed but the committer distribution has not finished: trading
+        // through the contract (swaps + post-threshold commits) stays closed
+        // until every committer's ledger row has been processed and the
+        // native pool is seeded.
+        match: /DistributionInProgress|ContinueDistribution until it completes|distribution is in progress/i,
+        message:
+            'This pool crossed its funding goal and is distributing tokens to its ' +
+            'committers. Trading opens automatically once the distribution completes — ' +
+            'please try again shortly.',
+        transient: true,
+    },
+    {
+        // Swap/commit sent before the pool crossed its threshold.
+        match: /ShortOfThreshold|short of threshold/i,
+        message:
+            'This pool has not reached its funding goal yet, so trading is not open. ' +
+            'You can support it by committing instead.',
+        transient: false,
+    },
+    {
+        // WithdrawCommit before the 18-month unlock.
+        match: /CommitWithdrawLocked|unlocks withdrawals at/i,
+        message:
+            'Commits can only be withdrawn from a pool that has not reached its goal ' +
+            '18 months after creation. This pool\'s withdrawal window has not opened yet.',
+        transient: false,
+    },
+    {
+        // WithdrawCommit after the pool crossed.
+        match: /CommitWithdrawAfterThreshold|can no longer be withdrawn/i,
+        message:
+            'This pool reached its funding goal, so commits can no longer be withdrawn — ' +
+            'your tokens are (or will be) distributed instead.',
+        transient: false,
+    },
+    {
+        // WithdrawCommit with no ledger entry.
+        match: /NoCommitToWithdraw|No commit to withdraw/i,
+        message: 'This wallet has no commit in this pool to withdraw.',
+        transient: false,
+    },
+    {
         // Belief price required post-threshold (slippage protection).
         match: /belief_price is required|BeliefPriceRequired/i,
         message:
