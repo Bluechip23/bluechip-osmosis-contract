@@ -168,18 +168,27 @@ export interface ChainConfig {
     coinDecimals: number;
 }
 
-// Default config — the osmo-test-5 testnet, where the contracts are
-// currently deployed (osmo_testnet_v2). Override the factory address and
-// endpoints via VITE_* env vars (e.g. for the future mainnet deployment).
-// `nativeDenom` is only a fallback — the live denom is read from the
-// factory config / pool `pair {}` query wherever a real pool is involved.
+// Live osmosis-1 deployment (factory code 1904 / creator-pool code 1906 /
+// router code 1903). Fill in from osmosis_mainnet.state after
+// deploy_osmosis.sh instantiates the contracts.
+export const MAINNET_FACTORY_ADDRESS = 'FILL_ME_FROM_osmosis_mainnet.state';
+
+// Testnet (osmo-test-5, osmo_testnet_v2 deployment) — kept for dry-runs;
+// select it with the VITE_* env vars below.
+export const TESTNET_FACTORY_ADDRESS =
+    'osmo1p93hcfzjnjfv0vtfxmunpqc25tq3p2vzh76hq3wxfz2zyayw4hzq4ac3vt';
+
+// Default config — the LIVE osmosis-1 mainnet deployment. Point back at
+// the osmo-test-5 testnet by setting all four VITE_* overrides (see
+// .env.local.example). `nativeDenom` is only a fallback — the live denom
+// is read from the factory config / pool `pair {}` query wherever a real
+// pool is involved.
 export const DEFAULT_CHAIN_CONFIG: ChainConfig = {
-    chainId: 'osmo-test-5',
-    chainName: 'Osmosis Testnet',
-    rpc: 'https://rpc.osmotest5.osmosis.zone',
-    rest: 'https://lcd.osmotest5.osmosis.zone',
-    factoryAddress: import.meta.env.VITE_FACTORY_ADDRESS
-        || 'osmo1p93hcfzjnjfv0vtfxmunpqc25tq3p2vzh76hq3wxfz2zyayw4hzq4ac3vt',
+    chainId: import.meta.env.VITE_CHAIN_ID || 'osmosis-1',
+    chainName: import.meta.env.VITE_CHAIN_ID === 'osmo-test-5' ? 'Osmosis Testnet' : 'Osmosis',
+    rpc: import.meta.env.VITE_RPC_ENDPOINT || 'https://rpc.osmosis.zone',
+    rest: import.meta.env.VITE_REST_ENDPOINT || 'https://lcd.osmosis.zone',
+    factoryAddress: import.meta.env.VITE_FACTORY_ADDRESS || MAINNET_FACTORY_ADDRESS,
     nativeDenom: 'uosmo',
     coinDecimals: 6,
 };
