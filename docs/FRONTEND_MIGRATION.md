@@ -39,12 +39,22 @@ Your visitors will need the **Keplr Wallet** browser extension to interact with 
 
 > **Tip:** If a visitor does not have Keplr installed, the code below will show them a friendly message with a link to install it.
 
-### For You (The Website Owner)
+Visitors also need a little **OSMO** in their wallet — it is both what they commit/trade with and what pays the (tiny, a few cents) network fee on each transaction. OSMO can be bought on most major exchanges (Coinbase, Kraken, Binance...) and withdrawn to the visitor's `osmo1...` address, or swapped into on [app.osmosis.zone](https://app.osmosis.zone). Your page never holds anyone's funds — every transaction is signed by the visitor in their own wallet.
+
+### For You (the Website Owner)
 
 You need:
-1. A website where you can add HTML and JavaScript (WordPress, Squarespace with code injection, a custom site, etc.)
-2. Your **Pool Contract Address** — this is the address of your creator pool on Osmosis (looks like `osmo1abc...xyz`)
-3. Your **Factory Contract Address** — only needed if you want to create new pools
+1. **A website where you can paste HTML.** Anything works: WordPress, Squarespace, Wix, Webflow, Ghost, Carrd, or a hand-written page. You do not need hosting for any BlueChip code beyond your normal site — there is no server, no database, and no API key. The pasted code runs in your visitor's browser and talks straight to the Osmosis blockchain through their wallet.
+2. **Your Pool Contract Address** — the address of your creator pool (looks like `osmo1...`, 63 characters). You get it when your pool is created (Section 9): it is in the creation transaction, and it is also listed by the factory's public `pools` registry, so the BlueChip explorer's pool page for your token shows it too. Keep it handy — it is the one value every snippet below needs.
+3. **Your Factory Contract Address** — already filled into the config in Section 2 (it is the same for everyone); you only touch it if you deploy your own factory.
+
+### How your page connects to the chain (no server required)
+
+Every snippet in this guide follows the same three-step pattern, whether you use the prebuilt widget or the hand-rolled code:
+
+1. **Connect** — the visitor clicks a button, Keplr pops up, and they approve your site. This gives the page their `osmo1...` address and the ability to *ask* for signatures (never to sign by itself).
+2. **Read** — the page queries the pool contract over a public Osmosis RPC/REST endpoint (`rpc.osmosis.zone` / `lcd.osmosis.zone`, already in the config). Reads are free and need no wallet.
+3. **Act** — when the visitor clicks Subscribe/Buy/Sell, the page builds the transaction and Keplr shows it to the visitor for approval. Nothing moves without their explicit confirmation, and the fee is paid by them in OSMO.
 
 ---
 
@@ -66,9 +76,34 @@ script tag, and the only thing you edit is your pool address:
 </div>
 ```
 
-Full options (custom labels, fixed amounts, JS API):
+The widget's tags take these attributes:
+
+| Attribute | On | Meaning |
+|---|---|---|
+| `data-pool` | both | Your creator pool address (the one value you must set) |
+| `data-amount` | subscribe | Pre-filled OSMO amount (visitor can edit it) |
+| `data-fixed-amount` | subscribe | Add this (no value needed) to lock the amount — no input box |
+| `data-label` | both | Custom button text |
+| `data-min-osmo` | gate | Minimum lifetime OSMO committed to see the content |
+| `data-active-days` | gate | How recent the last commit must be to count (default 30) |
+
+Full options and the JS API (`BluechipWidget.connect/subscribe/checkSubscription`):
 [widget/README.md](https://github.com/Bluechip23/bluechipblockexplorer/tree/main/widget)
 in the bluechipblockexplorer repo.
+
+**Where to paste it, by platform:**
+
+- **WordPress:** edit the page/post, add a **Custom HTML** block, paste the script tag and the `<div>`s.
+- **Squarespace:** add a **Code** block (or Settings → Advanced → Code Injection for the script tag site-wide).
+- **Wix:** add an **Embed HTML** element (Add → Embed Code → Embed HTML) and paste everything inside it.
+- **Webflow:** add an **Embed** element; for the script tag you can also use Page Settings → Custom Code.
+- **Ghost:** use an **HTML card** in the editor.
+- **Plain HTML site:** paste the script tag once (e.g. before `</body>`) and the `<div>`s wherever the buttons should appear.
+
+> **Gated content caveat:** `data-bluechip-gate` hides content in the
+> browser only — a technical visitor can bypass it with dev tools. Use it
+> for perks and previews; for anything valuable, use the server-verified
+> pattern in Section 11.
 
 ### Manual path: load CosmJS yourself
 
@@ -334,6 +369,18 @@ async function handleSubscribe() {
         // the swap reverts instead of filling at the worse price.
         var beliefPrice = null;
         if (isThresholdCrossed) {
+            // A crossed pool may still be paying out the supporter airdrop.
+            // Post-threshold commits are refused until it finishes, so
+            // surface that precisely instead of a failed quote.
+            var dist = await window.bluechipClient.queryContractSmart(
+                BLUECHIP_CONFIG.poolAddress, { distribution_state: {} }
+            );
+            if (dist) {
+                statusEl.innerHTML = '<div style="color:#e65100;">This pool reached its goal ' +
+                    'and is distributing tokens to its supporters. Subscribing reopens ' +
+                    'automatically when the distribution completes — try again shortly.</div>';
+                return;
+            }
             var sim = await window.bluechipClient.queryContractSmart(
                 BLUECHIP_CONFIG.poolAddress,
                 { simulation: { offer_asset: {
@@ -374,12 +421,14 @@ async function handleSubscribe() {
             BLUECHIP_CONFIG.poolAddress,
             msg,
             // Osmosis enforces a non-zero base fee — never send an empty fee
-            // amount (0.025uosmo per gas is the registry average). A
+            // amount, and the base fee MOVES (~0.03 uosmo/gas at launch; these
+            // amounts price gas at 0.04 for headroom — only gas actually
+            // used is paid). A
             // pre-threshold commit can be the one that crosses the
             // threshold, which creates the native pool in the same tx —
             // budget gas for it.
             {
-                amount: [{ denom: "uosmo", amount: isThresholdCrossed ? "20000" : "75000" }],
+                amount: [{ denom: "uosmo", amount: isThresholdCrossed ? "32000" : "120000" }],
                 gas: isThresholdCrossed ? "800000" : "3000000"
             },
             "Commit",
@@ -480,19 +529,25 @@ async function handleBuy() {
             amount: microAmount
         };
 
-        // Take a live quote and fix belief_price from it. simple_swap
-        // accepts belief_price: null, but setting it is what actually
-        // bounds sandwiching — a front-run that moves the pool makes the
-        // swap revert instead of filling at the worse price.
-        var beliefPrice = null;
+        // Take a live quote and fix belief_price from it. A direct
+        // simple_swap REQUIRES belief_price — the pool rejects null (only
+        // the registered multi-hop router is exempt). It is also what
+        // bounds sandwiching: a front-run that moves the pool makes the
+        // swap revert instead of filling at the worse price. If the quote
+        // fails, DON'T send the swap — the pool may still be distributing
+        // the supporter airdrop (trading opens when it finishes).
         var sim = await window.bluechipClient.queryContractSmart(
             BLUECHIP_CONFIG.poolAddress,
             { simulation: { offer_asset: offerAsset } }
         );
         var expectedOut = parseInt(sim.return_amount);
-        if (expectedOut > 0) {
-            beliefPrice = (parseInt(microAmount) / expectedOut).toFixed(18);
+        if (!expectedOut || expectedOut <= 0) {
+            statusEl.innerHTML = '<div style="color:red;">Could not get a price quote — ' +
+                'the pool may not be open for trading yet (still funding, or still ' +
+                'distributing tokens to supporters). Try again later.</div>';
+            return;
         }
+        var beliefPrice = (parseInt(microAmount) / expectedOut).toFixed(18);
 
         // SimpleSwap: send OSMO, receive the creator's TokenFactory tokens
         var msg = {
@@ -515,7 +570,7 @@ async function handleBuy() {
             window.bluechipAddress,
             BLUECHIP_CONFIG.poolAddress,
             msg,
-            { amount: [{ denom: "uosmo", amount: "12500" }], gas: "500000" },
+            { amount: [{ denom: "uosmo", amount: "20000" }], gas: "500000" },
             "Buy Token",
             funds
         );
@@ -629,15 +684,20 @@ async function handleSell() {
         };
 
         // Live quote → belief_price, same anti-sandwich guard as the buy.
-        var beliefPrice = null;
+        // REQUIRED: the pool rejects a direct simple_swap without it, so a
+        // failed quote aborts here instead of broadcasting a doomed tx.
         var sim = await window.bluechipClient.queryContractSmart(
             BLUECHIP_CONFIG.poolAddress,
             { simulation: { offer_asset: offerAsset } }
         );
         var expectedOut = parseInt(sim.return_amount);
-        if (expectedOut > 0) {
-            beliefPrice = (parseInt(microAmount) / expectedOut).toFixed(18);
+        if (!expectedOut || expectedOut <= 0) {
+            statusEl.innerHTML = '<div style="color:red;">Could not get a price quote — ' +
+                'the pool may not be open for trading yet (still funding, or still ' +
+                'distributing tokens to supporters). Try again later.</div>';
+            return;
         }
+        var beliefPrice = (parseInt(microAmount) / expectedOut).toFixed(18);
 
         // Same simple_swap as a buy — executed on the POOL, with the
         // creator token denom attached as native funds.
@@ -660,7 +720,7 @@ async function handleSell() {
             window.bluechipAddress,
             BLUECHIP_CONFIG.poolAddress,   // the pool contract, NOT a token contract
             msg,
-            { amount: [{ denom: "uosmo", amount: "12500" }], gas: "500000" },
+            { amount: [{ denom: "uosmo", amount: "20000" }], gas: "500000" },
             "Sell Token",
             funds
         );
@@ -742,7 +802,7 @@ async function crossTokenSwap(fromDenom, fromPool, toDenom, toPool, amountMicro,
                 recipient:       null
             }
         },
-        { amount: [{ denom: "uosmo", amount: "22500" }], gas: "900000" },
+        { amount: [{ denom: "uosmo", amount: "36000" }], gas: "900000" },
         "Cross-Token Swap",
         [{ denom: fromDenom, amount: amountMicro }]
     );
@@ -752,7 +812,7 @@ async function crossTokenSwap(fromDenom, fromPool, toDenom, toPool, amountMicro,
 </script>
 ```
 
-Both pools in the route must be past their threshold (active pools). Get the router address from the BlueChip team alongside the factory address.
+Both pools in the route must be past their threshold (active pools). The live osmosis-1 router address is already in the Section 2 config block.
 
 ---
 
@@ -937,7 +997,7 @@ async function handleCreatePool() {
             window.bluechipAddress,
             BLUECHIP_CONFIG.factoryAddress,
             msg,
-            { amount: [{ denom: "uosmo", amount: "75000" }], gas: "3000000" },
+            { amount: [{ denom: "uosmo", amount: "120000" }], gas: "3000000" },
             memo,
             funds
         );
@@ -1558,6 +1618,17 @@ Here's a complete, self-contained HTML page you can save and use. It includes wa
 </html>
 ```
 
+### Test your page before sharing it
+
+Work through this once with your own wallet and a small amount:
+
+1. **Open the page and click Connect.** Keplr should pop up asking to approve your site; after approving, your `osmo1...` address and OSMO balance appear. If nothing happens, check the browser console (F12) — the usual cause is the config block missing or pasted below the buttons.
+2. **Check the pool status** (Section 10's `checkPoolStatus`, or just look at your pool's page on the BlueChip explorer). A pool that is still **funding** supports Subscribe only; Buy/Sell start working once it has crossed its threshold AND finished distributing the supporter airdrop.
+3. **Subscribe a small amount** (the minimum is 115 OSMO before the threshold, 25 after). Keplr shows the exact OSMO leaving your wallet before you approve. On success the page shows a transaction hash — paste it into [Mintscan](https://www.mintscan.io/osmosis) to see it on-chain.
+4. **Verify the record:** run Section 10's `getSubscriptionInfo` with your address — `total_paid_native` should equal what you committed (in micro-OSMO: 1 OSMO = 1,000,000).
+5. **If the pool is open, test Buy then Sell** with a few OSMO. Both should show a hash; your creator-token balance is visible in Keplr (it may need "Manage token list" to show the `factory/...` denom) and via Section 10's balance query.
+6. **Test the failure path too:** click Subscribe with the amount box empty, and with Keplr locked — the page should show a readable message, not freeze.
+
 ---
 
 ## 13. Troubleshooting
@@ -1566,8 +1637,9 @@ Here's a complete, self-contained HTML page you can save and use. It includes wa
 |---------|----------|
 | **"Please install Keplr extension"** | Install Keplr from [keplr.app/get](https://www.keplr.app/get) and refresh the page |
 | **"Failed to connect"** | Make sure you approved Osmosis in Keplr. Try disconnecting and reconnecting |
-| **"out of gas"** | Increase the gas limit in the `execute()` call (e.g., change `"500000"` to `"800000"`) |
-| **"insufficient funds"** | You need more OSMO. Check your balance in Keplr |
+| **"out of gas"** | Increase the gas limit in the `execute()` call (e.g., change `"500000"` to `"800000"`) — and scale the fee `amount` with it (0.04 uosmo per gas unit) |
+| **"insufficient fee" / "fee lower than base fee"** | Osmosis's base fee moves; the fee attached was below it. This guide's snippets price gas at 0.04 uosmo/gas — if you lowered them, put them back, or check the live floor at `lcd.osmosis.zone/osmosis/txfees/v1beta1/cur_eip_base_fee` |
+| **"insufficient funds"** | You need more OSMO. Check your balance in Keplr (the fee is paid in OSMO too) |
 | **"Belief price required" (post-threshold commit)** | Once the pool is active, commits must carry a `belief_price`. Take a live `simulation` quote and set `belief_price = offer / expected_out` (see Section 4) |
 | **"Invalid commit-pool creation funds: ... Send exactly one denom"** | Create-pool requires exactly one coin entry of `uosmo`. Remove any IBC / tokenfactory / stray denoms from the `funds` array before re-broadcasting |
 | **"Insufficient commit-pool creation fee"** | The attached OSMO is below the factory's flat `pool_creation_fee`. Query `{ factory: {} }` for the live value and re-attach |
@@ -1589,15 +1661,15 @@ Here's a complete, self-contained HTML page you can save and use. It includes wa
 
 ## 14. Contract Address Reference
 
-These are the addresses you need. Get them from the BlueChip team or a block explorer:
-
-| Identifier | What It Is | Where to Find |
+| Identifier | What It Is | Value / Where to Find |
 |------------|-----------|---------------|
-| **Factory Address** | Creates new pools; registry of all pools | Deployment records / block explorer |
-| **Pool Address** | Your specific creator pool | Returned when pool is created (tx hash), or the factory `pools` query |
-| **Router Address** | Multi-hop cross-token swaps | Deployment records (deployed alongside the factory) |
+| **Factory Address** | Creates new pools; registry of all pools | Live on osmosis-1: `osmo13e4026ryv93zasye5p2sp3rrmtq2n89vz5dq7mdyy28z3ushquqsyqg3y4` |
+| **Router Address** | Multi-hop cross-token swaps | Live on osmosis-1: `osmo1dj65w2zj2y5pam55zmdr6tteusecdkfvmg6krg947eq4n64k9dgsl5528h` |
+| **Pool Address** | Your specific creator pool | Returned when your pool is created (in the tx events), listed by the factory `pools` query, and shown on your pool's page in the BlueChip explorer |
 | **Creator Token Denom** | Native TokenFactory denom `factory/{pool}/{sub}` | Query the pool's `pair` endpoint |
 | **GAMM Pool ID** | The native Osmosis pool, created once the supporter airdrop has been distributed | The pool's `{ native_pool_id: {} }` query / Osmosis app |
+
+(Testnet osmo-test-5, for dry-runs: factory `osmo1p93hcfzjnjfv0vtfxmunpqc25tq3p2vzh76hq3wxfz2zyayw4hzq4ac3vt`, router `osmo1wwx4sw56hc7srmcv2cu2un58kg2k34t9zlmrqj2244glj26fsj6q2z8jy2`.)
 
 ### How to Find Your Creator Token Denom
 

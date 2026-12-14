@@ -26,7 +26,9 @@ const OSMOSIS_MAINNET: NetworkConfig = {
     chainName: 'Osmosis',
     rpc: 'https://rpc.osmosis.zone',
     denom: 'uosmo',
-    gasPrice: '0.025uosmo',
+    // Mainnet runs an EIP-1559-style fee market (base fee ~0.03 uosmo at
+    // launch); 0.04 leaves headroom and only gas actually used is paid.
+    gasPrice: '0.04uosmo',
 };
 
 const OSMOSIS_TESTNET: NetworkConfig = {
