@@ -143,12 +143,13 @@ export const gammRegistryTypes: ReadonlyArray<[string, any]> = [
 /**
  * A SigningStargateClient that can sign GAMM messages, built from the SAME
  * wallet signer the app already uses. `gasPrice` lets `fee: "auto"` work
- * (join/exit are simulated). Osmosis mainnet base fee ≈ 0.025 uosmo.
+ * (join/exit are simulated). Osmosis mainnet base fee ≈ 0.03 uosmo and
+ * moves; 0.04 leaves headroom and only gas actually used is paid.
  */
 export async function getGammSigningClient(
     rpc: string,
     signer: OfflineSigner,
-    gasPriceStr = '0.03uosmo',
+    gasPriceStr = '0.04uosmo',
 ): Promise<SigningStargateClient> {
     const registry = new Registry([...defaultRegistryTypes]);
     for (const [url, type] of gammRegistryTypes) {
